@@ -6,10 +6,8 @@ extern "C" {
 
 #include <stdint.h>
 
-// Opaque wrapper types exposed to Swift. Implementation details are hidden
-// behind an internal pointer.
-typedef struct swbt_session_t { void* impl; } swbt_session_t;
-typedef struct swbt_torrent_handle_t { void* impl; } swbt_torrent_handle_t;
+typedef struct swbt_session_t swbt_session_t;
+typedef struct swbt_torrent_handle_t swbt_torrent_handle_t;
 
 typedef enum swbt_error_code_e {
     SWBT_OK = 0,
@@ -26,8 +24,12 @@ typedef struct swbt_session_config_t {
     int32_t enable_natpmp; // bool
     int32_t download_rate_limit; // bytes/sec, 0 = unlimited
     int32_t upload_rate_limit;   // bytes/sec, 0 = unlimited
-    int32_t post_status_interval_ms; // e.g. 1000
 } swbt_session_config_t;
+
+typedef enum swbt_state_e {
+    SWBT_UNKNOWN, SWBT_CHECKING, SWBT_DOWNLOADING, SWBT_SEEDING,
+    SWBT_PAUSED, SWBT_QUEUED, SWBT_ERROR, SWBT_FINISHED
+} swbt_state_e;
 
 typedef struct swbt_torrent_status_t {
     double progress;           // 0.0..1.0
@@ -37,7 +39,7 @@ typedef struct swbt_torrent_status_t {
     int64_t total_uploaded;    // bytes
     int32_t num_peers;
     int32_t num_seeds;
-    int32_t state;             // implementation-defined
+    swbt_state_e state;
     int32_t has_metadata;      // bool
     char info_hash[65];        // hex-encoded SHA1/SHA256 (null-terminated)
     char name[256];            // torrent name (best-effort, null-terminated)
@@ -58,6 +60,8 @@ swbt_error_code_e swbt_add_torrent_file(swbt_session_t* session,
                                         const char* save_path,
                                         swbt_torrent_handle_t** out_handle);
 
+// Removing a torrent never frees the caller's handle. Release it exactly once.
+void swbt_torrent_handle_free(swbt_torrent_handle_t* handle);
 void swbt_remove_torrent(swbt_session_t* session,
                          swbt_torrent_handle_t* handle,
                          int with_data);
@@ -125,11 +129,12 @@ typedef struct swbt_torrent_overview_t {
     char name[256];
 } swbt_torrent_overview_t;
 
+int swbt_session_torrent_count(swbt_session_t* session);
 int swbt_session_list_overview(swbt_session_t* session,
                                swbt_torrent_overview_t* out_items,
                                int max_count);
 
-// Find torrent by hex info-hash and return a handle (caller owns and must free via remove_torrent)
+// Find torrent by hex info-hash and return a handle (release with swbt_torrent_handle_free)
 swbt_error_code_e swbt_session_find_torrent(swbt_session_t* session,
                                             const char* info_hash_hex,
                                             swbt_torrent_handle_t** out_handle);
@@ -187,5 +192,3 @@ void swbt_torrent_set_rate_limits(swbt_torrent_handle_t* handle,
 #ifdef __cplusplus
 } // extern "C"
 #endif
-
-

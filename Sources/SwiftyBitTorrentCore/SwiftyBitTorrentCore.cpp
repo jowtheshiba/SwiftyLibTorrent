@@ -1,553 +1,500 @@
 #include "SwiftyBitTorrentCore.h"
 
-#include <string>
-#include <memory>
-#include <cstdio>
-#include <vector>
-#include <cstring>
-#include <algorithm>
-#ifdef __APPLE__
-#include <TargetConditionals.h>
-#endif
-
 #if defined(SWBT_USE_LIBTORRENT)
-// libtorrent (macOS only)
-#include <libtorrent/session.hpp>
-#include <libtorrent/settings_pack.hpp>
-#include <libtorrent/add_torrent_params.hpp>
-#include <libtorrent/magnet_uri.hpp>
-#include <libtorrent/torrent_info.hpp>
-#include <libtorrent/torrent_handle.hpp>
-#include <libtorrent/torrent_status.hpp>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include <libtorrent/alert_types.hpp>
-#include <libtorrent/alert.hpp>
-#include <libtorrent/bencode.hpp>
+#include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/read_resume_data.hpp>
+#include <libtorrent/session.hpp>
 #include <libtorrent/write_resume_data.hpp>
 
 namespace lt = libtorrent;
 
-struct SwbtSessionImpl {
-    std::unique_ptr<lt::session> session;
-    std::string default_save_path;
+struct ResumeItem {
+    lt::info_hash_t hashes;
+    std::vector<char> data;
 };
 
-struct SwbtTorrentHandleImpl {
-    lt::torrent_handle handle;
+struct ManagedTorrent {
+    explicit ManagedTorrent(lt::torrent_handle t) : handle(std::move(t)) {}
+    const lt::torrent_handle handle;
+    std::atomic<bool> removed{false};
 };
 
-static void hex_encode(const unsigned char* data, int len, char* out, int out_len) {
-    static const char* hex = "0123456789abcdef";
-    int need = len * 2 + 1;
-    if (out_len <= 0) return;
-    int n = std::min(need, out_len);
-    int pairs = std::min(len, (out_len - 1) / 2);
-    for (int i = 0; i < pairs; ++i) {
-        out[i * 2] = hex[(data[i] >> 4) & 0xF];
-        out[i * 2 + 1] = hex[data[i] & 0xF];
+struct swbt_session_t {
+    explicit swbt_session_t(const lt::settings_pack& settings) : session(settings) {}
+
+    lt::session session;
+    std::string default_save_path = ".";
+
+    // Duplicate adds and lookups share removal state, even during concurrent reads.
+    std::mutex torrents_mutex;
+    std::map<lt::torrent_handle, std::shared_ptr<ManagedTorrent>> torrents;
+
+    std::mutex alerts_mutex;
+    std::deque<swbt_torrent_status_t> updates;
+    std::deque<swbt_alert_t> alerts;
+    std::deque<ResumeItem> resume;
+};
+
+struct swbt_torrent_handle_t {
+    swbt_session_t* owner;
+    std::shared_ptr<ManagedTorrent> torrent;
+};
+
+// libtorrent may throw if removal races a handle operation. Never unwind into Swift.
+template <typename Result, typename Fn>
+static Result with_torrent(swbt_torrent_handle_t* h, Result fallback, Fn fn) {
+    if (!h || h->torrent->removed) return fallback;
+    try {
+        return fn(h->torrent->handle);
+    } catch (...) {}
+    return fallback;
+}
+
+template <typename Fn>
+static void with_torrent(swbt_torrent_handle_t* h, Fn fn) {
+    with_torrent(h, false, [&](const lt::torrent_handle& t) { fn(t); return true; });
+}
+
+static void fill_hash(const lt::info_hash_t& hashes, char* out, int capacity) {
+    static constexpr char hex[] = "0123456789abcdef";
+    const auto* bytes = reinterpret_cast<const unsigned char*>(
+        hashes.has_v2() ? hashes.v2.data() : hashes.v1.data());
+    int size = hashes.has_v2() ? 32 : hashes.has_v1() ? 20 : 0;
+    int count = std::min(size, (capacity - 1) / 2);
+    for (int i = 0; i < count; ++i) {
+        out[2 * i] = hex[bytes[i] >> 4];
+        out[2 * i + 1] = hex[bytes[i] & 15];
     }
-    out[std::min(out_len - 1, pairs * 2)] = '\0';
+    out[2 * count] = '\0';
 }
 
-static void fill_infohash_hex(const lt::torrent_handle& th, char* out, int out_len) {
-#if LT_VERSION_NUM >= 10200
-    auto ih = th.info_hashes();
-    if (ih.has_v2()) {
-        auto v2 = ih.v2;
-        hex_encode(reinterpret_cast<const unsigned char*>(v2.data()), v2.size(), out, out_len);
-    } else if (ih.has_v1()) {
-        auto v1 = ih.v1;
-        hex_encode(reinterpret_cast<const unsigned char*>(v1.data()), v1.size(), out, out_len);
-    } else {
-        if (out_len > 0) out[0] = '\0';
+template <size_t N>
+static void copy_string(char (&out)[N], const std::string& str) {
+    auto n = std::min(N - 1, str.size());
+    std::memcpy(out, str.data(), n);
+    out[n] = '\0';
+}
+
+static swbt_state_e torrent_state(const lt::torrent_status& st) {
+    if (st.errc) return SWBT_ERROR;
+    if (st.flags & lt::torrent_flags::paused)
+        return (st.flags & lt::torrent_flags::auto_managed) ? SWBT_QUEUED : SWBT_PAUSED;
+    switch (st.state) {
+        case lt::torrent_status::checking_files:
+        case lt::torrent_status::checking_resume_data: return SWBT_CHECKING;
+        case lt::torrent_status::downloading_metadata:
+        case lt::torrent_status::downloading: return SWBT_DOWNLOADING;
+        case lt::torrent_status::finished: return SWBT_FINISHED;
+        case lt::torrent_status::seeding: return SWBT_SEEDING;
+        default: return SWBT_UNKNOWN;
     }
-#else
-    auto ih = th.info_hash();
-    hex_encode(reinterpret_cast<const unsigned char*>(ih.data()), ih.size(), out, out_len);
-#endif
 }
 
-static void copy_cstr_safe(char* dst, int dst_len, const std::string& s) {
-    if (dst_len <= 0) return;
-    std::size_t n = std::min<std::size_t>(dst_len - 1, s.size());
-    std::memcpy(dst, s.data(), n);
-    dst[n] = '\0';
+static constexpr auto status_flags = lt::torrent_handle::query_name
+    | lt::torrent_handle::query_accurate_download_counters;
+
+static swbt_torrent_status_t status_from(const lt::torrent_status& st) {
+    swbt_torrent_status_t out{};
+    out.progress = st.progress;
+    out.download_rate = st.download_rate;
+    out.upload_rate = st.upload_rate;
+    out.total_downloaded = st.total_download;
+    out.total_uploaded = st.total_upload;
+    out.num_peers = st.num_peers;
+    out.num_seeds = st.num_seeds;
+    out.state = torrent_state(st);
+    out.has_metadata = st.has_metadata;
+    fill_hash(st.info_hashes, out.info_hash, sizeof(out.info_hash));
+    copy_string(out.name, st.name);
+    return out;
 }
 
-static lt::settings_pack build_settings(const swbt_session_config_t* c) {
+swbt_session_t* swbt_session_new(const swbt_session_config_t* c) try {
     lt::settings_pack pack;
+    pack.set_int(lt::settings_pack::alert_mask, static_cast<int>(
+        lt::alert_category::error | lt::alert_category::status | lt::alert_category::storage));
     if (c) {
-        // Networking / discovery toggles
         pack.set_bool(lt::settings_pack::enable_dht, c->enable_dht != 0);
         pack.set_bool(lt::settings_pack::enable_lsd, c->enable_lsd != 0);
         pack.set_bool(lt::settings_pack::enable_upnp, c->enable_upnp != 0);
         pack.set_bool(lt::settings_pack::enable_natpmp, c->enable_natpmp != 0);
-        if (c->download_rate_limit > 0) pack.set_int(lt::settings_pack::download_rate_limit, c->download_rate_limit);
-        if (c->upload_rate_limit > 0) pack.set_int(lt::settings_pack::upload_rate_limit, c->upload_rate_limit);
-
-        if (c->listen_port > 0) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "0.0.0.0:%d,[::]:%d", c->listen_port, c->listen_port);
-            pack.set_str(lt::settings_pack::listen_interfaces, buf);
-        }
+        pack.set_int(lt::settings_pack::download_rate_limit, std::max(0, c->download_rate_limit));
+        pack.set_int(lt::settings_pack::upload_rate_limit, std::max(0, c->upload_rate_limit));
+        auto port = std::to_string(c->listen_port);
+        pack.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:" + port + ",[::]:" + port);
     }
-    return pack;
+    auto s = std::make_unique<swbt_session_t>(pack);
+    if (c && c->save_path && *c->save_path) s->default_save_path = c->save_path;
+    return s.release();
+} catch (...) { return nullptr; }
+
+void swbt_session_free(swbt_session_t* s) { delete s; }
+void swbt_torrent_handle_free(swbt_torrent_handle_t* h) { delete h; }
+
+static bool matches(const lt::info_hash_t& expected, const lt::info_hash_t& actual) {
+    return (expected.has_v1() || expected.has_v2())
+        && (!expected.has_v1() || expected.v1 == actual.v1)
+        && (!expected.has_v2() || expected.v2 == actual.v2);
 }
 
-swbt_session_t* swbt_session_new(const swbt_session_config_t* config) {
-    auto s = new swbt_session_t{};
-    auto impl = new SwbtSessionImpl{};
-    lt::settings_pack pack = build_settings(config);
-    impl->session = std::make_unique<lt::session>(pack);
-    if (config && config->save_path) impl->default_save_path = config->save_path;
-    s->impl = impl;
-    return s;
-}
-
-void swbt_session_free(swbt_session_t* session) {
-    if (!session) return;
-    delete static_cast<SwbtSessionImpl*>(session->impl);
-    delete session;
-}
-
-swbt_error_code_e swbt_add_magnet(swbt_session_t* session,
-                                  const char* magnet_uri,
-                                  const char* save_path,
-                                  swbt_torrent_handle_t** out_handle) {
-    if (!session || !magnet_uri || !out_handle) return SWBT_ERR_INVALID_ARG;
+static swbt_error_code_e add_torrent(swbt_session_t* s, const char* source, bool magnet,
+    const char* path, const uint8_t* data, int size, swbt_torrent_handle_t** out) try {
+    if (!s || !source || !*source || !out || size < 0 || (size && !data)) return SWBT_ERR_INVALID_ARG;
+    *out = nullptr;
     lt::error_code ec;
-    lt::add_torrent_params p = lt::parse_magnet_uri(magnet_uri, ec);
-    if (ec) return SWBT_ERR_GENERIC;
-    if (save_path && save_path[0] != '\0') p.save_path = save_path;
-    else if (!static_cast<SwbtSessionImpl*>(session->impl)->default_save_path.empty()) p.save_path = static_cast<SwbtSessionImpl*>(session->impl)->default_save_path;
-    else p.save_path = ".";
-
-    lt::torrent_handle th = static_cast<SwbtSessionImpl*>(session->impl)->session->add_torrent(std::move(p), ec);
-    if (ec) return SWBT_ERR_GENERIC;
-    auto h = new swbt_torrent_handle_t{};
-    h->impl = new SwbtTorrentHandleImpl{th};
-    *out_handle = h;
-    return SWBT_OK;
-}
-
-swbt_error_code_e swbt_add_torrent_file(swbt_session_t* session,
-                                        const char* torrent_file_path,
-                                        const char* save_path,
-                                        swbt_torrent_handle_t** out_handle) {
-    if (!session || !torrent_file_path || !out_handle) return SWBT_ERR_INVALID_ARG;
-    lt::error_code ec;
-    auto ti = std::make_shared<lt::torrent_info>(torrent_file_path, ec);
-    if (ec) return SWBT_ERR_GENERIC;
     lt::add_torrent_params p;
-    p.ti = std::move(ti);
-    if (save_path && save_path[0] != '\0') p.save_path = save_path;
-    else if (!static_cast<SwbtSessionImpl*>(session->impl)->default_save_path.empty()) p.save_path = static_cast<SwbtSessionImpl*>(session->impl)->default_save_path;
-    else p.save_path = ".";
-
-    lt::torrent_handle th = static_cast<SwbtSessionImpl*>(session->impl)->session->add_torrent(std::move(p), ec);
+    if (size) {
+        p = lt::read_resume_data(lt::span<const char>(reinterpret_cast<const char*>(data), size), ec);
+        if (ec) return SWBT_ERR_INVALID_ARG;
+    }
+    if (magnet) {
+        auto expected = lt::parse_magnet_uri(source, ec);
+        if (ec) return SWBT_ERR_INVALID_ARG;
+        if (size) {
+            if (!matches(expected.info_hashes, p.info_hashes)
+                || (p.ti && !matches(expected.info_hashes, p.ti->info_hashes())))
+                return SWBT_ERR_INVALID_ARG;
+            lt::parse_magnet_uri(source, p, ec);
+            if (ec) return SWBT_ERR_INVALID_ARG;
+        } else {
+            p = std::move(expected);
+        }
+    } else {
+        p.ti = std::make_shared<lt::torrent_info>(source, ec);
+        if (ec) return SWBT_ERR_GENERIC;
+        if (size && !matches(p.info_hashes, p.ti->info_hashes())) return SWBT_ERR_INVALID_ARG;
+        p.info_hashes = p.ti->info_hashes();
+    }
+    p.save_path = path && *path ? path : s->default_save_path;
+    p.renamed_files.clear();
+    std::lock_guard<std::mutex> lock(s->torrents_mutex);
+    auto t = s->session.add_torrent(std::move(p), ec);
     if (ec) return SWBT_ERR_GENERIC;
-    auto h = new swbt_torrent_handle_t{};
-    h->impl = new SwbtTorrentHandleImpl{th};
-    *out_handle = h;
+    auto& entry = s->torrents[t];
+    if (!entry) entry = std::make_shared<ManagedTorrent>(t);
+    *out = new swbt_torrent_handle_t{s, entry};
     return SWBT_OK;
+} catch (...) { return SWBT_ERR_GENERIC; }
+
+swbt_error_code_e swbt_add_magnet_with_resume(swbt_session_t* s, const char* uri, const char* path,
+    const uint8_t* data, int size, swbt_torrent_handle_t** out) {
+    return add_torrent(s, uri, true, path, data, size, out);
 }
 
-void swbt_remove_torrent(swbt_session_t* session,
-                         swbt_torrent_handle_t* handle,
-                         int with_data) {
-    if (!session || !handle) return;
-    lt::remove_flags_t flags = {};
-    if (with_data) flags |= lt::session::delete_files;
-    auto himpl = static_cast<SwbtTorrentHandleImpl*>(handle->impl);
-    static_cast<SwbtSessionImpl*>(session->impl)->session->remove_torrent(himpl->handle, flags);
-    delete himpl;
-    delete handle;
+swbt_error_code_e swbt_add_torrent_file_with_resume(swbt_session_t* s, const char* file, const char* path,
+    const uint8_t* data, int size, swbt_torrent_handle_t** out) {
+    return add_torrent(s, file, false, path, data, size, out);
 }
 
-void swbt_torrent_pause(swbt_torrent_handle_t* handle) {
-    if (!handle) return;
-    static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle.pause();
+swbt_error_code_e swbt_add_magnet(swbt_session_t* s, const char* uri, const char* path, swbt_torrent_handle_t** out) {
+    return add_torrent(s, uri, true, path, nullptr, 0, out);
 }
 
-void swbt_torrent_resume(swbt_torrent_handle_t* handle) {
-    if (!handle) return;
-    static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle.resume();
+swbt_error_code_e swbt_add_torrent_file(swbt_session_t* s, const char* file, const char* path, swbt_torrent_handle_t** out) {
+    return add_torrent(s, file, false, path, nullptr, 0, out);
 }
 
-void swbt_torrent_force_reannounce(swbt_torrent_handle_t* handle) {
-    if (!handle) return;
-    static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle.force_reannounce();
+void swbt_remove_torrent(swbt_session_t* s, swbt_torrent_handle_t* h, int with_data) try {
+    if (!s || !h || h->owner != s) return;
+    std::lock_guard<std::mutex> lock(s->torrents_mutex);
+    auto& t = *h->torrent;
+    if (t.removed) return;
+    s->session.remove_torrent(t.handle, with_data ? lt::session::delete_files : lt::remove_flags_t{});
+    t.removed = true;
+    s->torrents.erase(t.handle);
+} catch (...) {}
+
+void swbt_torrent_pause(swbt_torrent_handle_t* h) {
+    with_torrent(h, [](const auto& t) {
+        t.unset_flags(lt::torrent_flags::auto_managed);
+        t.pause();
+    });
 }
 
-swbt_error_code_e swbt_torrent_status(swbt_torrent_handle_t* handle,
-                                      swbt_torrent_status_t* out_status) {
-    if (!handle || !out_status) return SWBT_ERR_INVALID_ARG;
-    lt::status_flags_t flags = lt::torrent_handle::query_name
-        | lt::torrent_handle::query_accurate_download_counters;
-    lt::torrent_status st = static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle.status(flags);
-
-    out_status->progress = st.progress;
-    out_status->download_rate = st.download_rate;
-    out_status->upload_rate = st.upload_rate;
-    out_status->total_downloaded = st.total_download;
-    out_status->total_uploaded = st.total_upload;
-    out_status->num_peers = st.num_peers;
-#ifdef __APPLE__
-    // num_seeds exists in libtorrent 1.2/2.0; if absent, leave zero
-#endif
-    out_status->num_seeds = st.num_seeds;
-    out_status->state = static_cast<int32_t>(st.state);
-    out_status->has_metadata = st.has_metadata ? 1 : 0;
-    // id and name
-    fill_infohash_hex(static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle, out_status->info_hash, sizeof(out_status->info_hash));
-    copy_cstr_safe(out_status->name, sizeof(out_status->name), st.name);
-    return SWBT_OK;
+void swbt_torrent_resume(swbt_torrent_handle_t* h) {
+    with_torrent(h, [](const auto& t) {
+        t.resume();
+        t.set_flags(lt::torrent_flags::auto_managed);
+    });
 }
 
-void swbt_session_post_torrent_updates(swbt_session_t* session) {
-    if (!session) return;
-    static_cast<SwbtSessionImpl*>(session->impl)->session->post_torrent_updates();
+void swbt_torrent_force_reannounce(swbt_torrent_handle_t* h) {
+    with_torrent(h, [](const auto& t) { t.force_reannounce(); });
 }
 
-int swbt_session_poll_updates(swbt_session_t* session,
-                              int timeout_ms,
-                              swbt_torrent_status_t* out_statuses,
-                              int max_count) {
-    if (!session || !out_statuses || max_count <= 0) return 0;
-    lt::session* s = static_cast<SwbtSessionImpl*>(session->impl)->session.get();
-    s->wait_for_alert(lt::milliseconds(timeout_ms));
-    std::vector<lt::alert*> alerts;
-    s->pop_alerts(&alerts);
-    int written = 0;
-    for (lt::alert* a : alerts) {
-        if (auto* upd = lt::alert_cast<lt::state_update_alert>(a)) {
-            for (const auto& st : upd->status) {
-                if (written >= max_count) return written;
-                swbt_torrent_status_t& o = out_statuses[written++];
-                o.progress = st.progress;
-                o.download_rate = st.download_rate;
-                o.upload_rate = st.upload_rate;
-                o.total_downloaded = st.total_download;
-                o.total_uploaded = st.total_upload;
-                o.num_peers = st.num_peers;
-                o.num_seeds = st.num_seeds;
-                o.state = static_cast<int32_t>(st.state);
-                o.has_metadata = st.has_metadata ? 1 : 0;
-                // fill id and name
-#if LT_VERSION_NUM >= 10200
-                if (st.info_hashes.has_v2()) hex_encode(reinterpret_cast<const unsigned char*>(st.info_hashes.v2.data()), st.info_hashes.v2.size(), o.info_hash, sizeof(o.info_hash));
-                else if (st.info_hashes.has_v1()) hex_encode(reinterpret_cast<const unsigned char*>(st.info_hashes.v1.data()), st.info_hashes.v1.size(), o.info_hash, sizeof(o.info_hash));
-                else if (sizeof(o.info_hash) > 0) o.info_hash[0] = '\0';
-#else
-                hex_encode(reinterpret_cast<const unsigned char*>(st.info_hash.data()), st.info_hash.size(), o.info_hash, sizeof(o.info_hash));
-#endif
-                copy_cstr_safe(o.name, sizeof(o.name), st.name);
+swbt_error_code_e swbt_torrent_status(swbt_torrent_handle_t* h, swbt_torrent_status_t* out) {
+    if (!out) return SWBT_ERR_INVALID_ARG;
+    return with_torrent(h, SWBT_ERR_GENERIC, [&](const auto& t) {
+        *out = status_from(t.status(status_flags));
+        return SWBT_OK;
+    });
+}
+
+swbt_error_code_e swbt_torrent_infohash(swbt_torrent_handle_t* h, char* out, int size) {
+    if (!out || size <= 0) return SWBT_ERR_INVALID_ARG;
+    return with_torrent(h, SWBT_ERR_GENERIC, [&](const auto& t) {
+        fill_hash(t.info_hashes(), out, size);
+        return SWBT_OK;
+    });
+}
+
+void swbt_torrent_save_resume(swbt_torrent_handle_t* h) {
+    with_torrent(h, [](const auto& t) { t.save_resume_data(lt::torrent_handle::save_info_dict); });
+}
+
+void swbt_session_post_torrent_updates(swbt_session_t* s) try {
+    if (s) s->session.post_torrent_updates(status_flags);
+} catch (...) {}
+
+// pop_alerts invalidates the preceding batch. Copy all supported events under
+// one lock, including events destined for a different consumer.
+static void collect_alerts(swbt_session_t& s) {
+    std::vector<lt::alert*> batch;
+    s.session.pop_alerts(&batch);
+    for (auto* a : batch) {
+        if (auto* update = lt::alert_cast<lt::state_update_alert>(a)) {
+            for (const auto& st : update->status) s.updates.push_back(status_from(st));
+        } else if (auto* saved = lt::alert_cast<lt::save_resume_data_alert>(a)) {
+            s.resume.push_back({saved->params.info_hashes, lt::write_resume_data_buf(saved->params)});
+        } else {
+            swbt_alert_t result{};
+            const lt::torrent_alert* torrent = nullptr;
+            if (auto* finished = lt::alert_cast<lt::torrent_finished_alert>(a)) {
+                result.type = SWBT_ALERT_TORRENT_FINISHED;
+                torrent = finished;
+            } else if (auto* metadata = lt::alert_cast<lt::metadata_received_alert>(a)) {
+                result.type = SWBT_ALERT_METADATA_RECEIVED;
+                torrent = metadata;
+            } else if (auto* error = lt::alert_cast<lt::torrent_error_alert>(a)) {
+                result.type = SWBT_ALERT_TORRENT_ERROR;
+                result.error_code = error->error.value();
+                torrent = error;
+            } else if (auto* failed = lt::alert_cast<lt::save_resume_data_failed_alert>(a)) {
+                result.type = SWBT_ALERT_TORRENT_ERROR;
+                result.error_code = failed->error.value();
+                torrent = failed;
+            } else if (auto* moved = lt::alert_cast<lt::storage_moved_failed_alert>(a)) {
+                result.type = SWBT_ALERT_TORRENT_ERROR;
+                result.error_code = moved->error.value();
+                torrent = moved;
+            } else if (auto* tracker = lt::alert_cast<lt::tracker_error_alert>(a)) {
+                result.type = SWBT_ALERT_TRACKER_ERROR;
+                result.error_code = tracker->error.value();
+                torrent = tracker;
+            } else continue;
+
+            try {
+                fill_hash(torrent->handle.info_hashes(), result.info_hash, sizeof(result.info_hash));
+            } catch (const lt::system_error&) {
+                // The torrent was removed. Still deliver the event and the rest of the batch.
             }
+            copy_string(result.message, a->message());
+            // Clients may never subscribe to alerts.
+            if (s.alerts.size() >= 1024) s.alerts.pop_front();
+            s.alerts.push_back(result);
         }
     }
-    return written;
 }
 
-swbt_error_code_e swbt_torrent_infohash(swbt_torrent_handle_t* handle, char* out_hex, int out_len) {
-    if (!handle || !out_hex || out_len <= 0) return SWBT_ERR_INVALID_ARG;
-    fill_infohash_hex(static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle, out_hex, out_len);
-    return SWBT_OK;
-}
-
-void swbt_torrent_save_resume(swbt_torrent_handle_t* handle) {
-    if (!handle) return;
-#if LT_VERSION_NUM >= 10200
-    static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle.save_resume_data(lt::torrent_handle::save_info_dict);
-#else
-    static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle.save_resume_data(lt::torrent_handle::save_info_dict);
-#endif
-}
-
-int swbt_session_poll_resume(swbt_session_t* session,
-                             int timeout_ms,
-                             swbt_resume_data_t* out_items,
-                             int max_count) {
-    if (!session || !out_items || max_count <= 0) return 0;
-    lt::session* s = static_cast<SwbtSessionImpl*>(session->impl)->session.get();
-    s->wait_for_alert(lt::milliseconds(timeout_ms));
-    std::vector<lt::alert*> alerts;
-    s->pop_alerts(&alerts);
-    int written = 0;
-    for (lt::alert* a : alerts) {
-        if (auto* ok = lt::alert_cast<lt::save_resume_data_alert>(a)) {
-            if (written >= max_count) return written;
-            auto& item = out_items[written++];
-            fill_infohash_hex(ok->handle, item.info_hash, sizeof(item.info_hash));
-            // encode resume data to buffer
-            std::vector<char> buf = lt::write_resume_data_buf(ok->params);
-            uint8_t* raw = static_cast<uint8_t*>(std::malloc(buf.size()));
-            if (raw && !buf.empty()) std::memcpy(raw, buf.data(), buf.size());
-            item.data = raw;
-            item.size = static_cast<int32_t>(buf.size());
+template <typename T, typename Output, typename Copy>
+static int poll(swbt_session_t* s, int timeout, Output* out, int max_count,
+                std::deque<T> swbt_session_t::*queue, Copy copy) {
+    if (!s || !out || max_count <= 0) return 0;
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + milliseconds(timeout);
+    int count = 0;
+    try {
+        auto& pending = s->*queue;
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lock(s->alerts_mutex);
+                if (pending.empty()) collect_alerts(*s);
+                while (count < max_count && !pending.empty()) {
+                    if (!copy(out[count], pending.front())) return count;
+                    ++count;
+                    pending.pop_front();
+                }
+            }
+            auto remaining = duration_cast<milliseconds>(deadline - steady_clock::now());
+            if (count || remaining.count() <= 0) break;
+            // Another poller may have already moved our event to pending.
+            s->session.wait_for_alert(std::min(remaining, milliseconds(25)));
         }
-    }
-    return written;
+    } catch (...) {}
+    return count;
+}
+
+int swbt_session_poll_updates(swbt_session_t* s, int timeout, swbt_torrent_status_t* out, int max_count) {
+    return poll(s, timeout, out, max_count, &swbt_session_t::updates,
+                [](auto& dst, const auto& src) { dst = src; return true; });
+}
+
+int swbt_session_poll_alerts(swbt_session_t* s, int timeout, swbt_alert_t* out, int max_count) {
+    return poll(s, timeout, out, max_count, &swbt_session_t::alerts,
+                [](auto& dst, const auto& src) { dst = src; return true; });
+}
+
+int swbt_session_poll_resume(swbt_session_t* s, int timeout, swbt_resume_data_t* out, int max_count) {
+    return poll(s, timeout, out, max_count, &swbt_session_t::resume,
+                [](swbt_resume_data_t& dst, const ResumeItem& src) {
+        if (src.data.empty() || src.data.size() > INT32_MAX) return false;
+        auto* bytes = static_cast<uint8_t*>(std::malloc(src.data.size()));
+        if (!bytes) return false;
+        std::memcpy(bytes, src.data.data(), src.data.size());
+        dst.data = bytes;
+        dst.size = static_cast<int32_t>(src.data.size());
+        fill_hash(src.hashes, dst.info_hash, sizeof(dst.info_hash));
+        return true;
+    });
 }
 
 void swbt_resume_data_free(swbt_resume_data_t* items, int count) {
-    if (!items || count <= 0) return;
+    if (!items) return;
     for (int i = 0; i < count; ++i) {
-        if (items[i].data) std::free(const_cast<uint8_t*>(items[i].data));
-        items[i].data = nullptr;
-        items[i].size = 0;
+        std::free(const_cast<uint8_t*>(items[i].data));
+        items[i] = {};
     }
 }
 
-static lt::add_torrent_params build_add_params_with_resume(const lt::add_torrent_params& base,
-                                                           const uint8_t* resume_data,
-                                                           int resume_size) {
-    lt::add_torrent_params p = base;
-    if (resume_data && resume_size > 0) {
-        p.resume_data.assign(reinterpret_cast<const char*>(resume_data), reinterpret_cast<const char*>(resume_data) + resume_size);
+int swbt_session_torrent_count(swbt_session_t* s) try {
+    if (!s) return 0;
+    std::lock_guard<std::mutex> lock(s->torrents_mutex);
+    return static_cast<int>(s->torrents.size());
+} catch (...) { return 0; }
+
+int swbt_session_list_overview(swbt_session_t* s, swbt_torrent_overview_t* out, int max_count) try {
+    if (!s || !out || max_count <= 0) return 0;
+    auto statuses = s->session.get_torrent_status([](const auto&) { return true; }, lt::torrent_handle::query_name);
+    int count = 0;
+    for (const auto& st : statuses) {
+        if (count >= max_count) break;
+        auto& item = out[count++];
+        fill_hash(st.info_hashes, item.info_hash, sizeof(item.info_hash));
+        copy_string(item.name, st.name);
     }
-    return p;
-}
+    return count;
+} catch (...) { return 0; }
 
-swbt_error_code_e swbt_add_magnet_with_resume(swbt_session_t* session,
-                                              const char* magnet_uri,
-                                              const char* save_path,
-                                              const uint8_t* resume_data,
-                                              int resume_size,
-                                              swbt_torrent_handle_t** out_handle) {
-    if (!session || !magnet_uri || !out_handle) return SWBT_ERR_INVALID_ARG;
-    lt::error_code ec;
-    lt::add_torrent_params base = lt::parse_magnet_uri(magnet_uri, ec);
-    if (ec) return SWBT_ERR_GENERIC;
-    if (save_path && save_path[0] != '\0') base.save_path = save_path;
-    else if (!static_cast<SwbtSessionImpl*>(session->impl)->default_save_path.empty()) base.save_path = static_cast<SwbtSessionImpl*>(session->impl)->default_save_path;
-    else base.save_path = ".";
-    lt::add_torrent_params p = build_add_params_with_resume(base, resume_data, resume_size);
-    lt::torrent_handle th = static_cast<SwbtSessionImpl*>(session->impl)->session->add_torrent(std::move(p), ec);
-    if (ec) return SWBT_ERR_GENERIC;
-    auto h = new swbt_torrent_handle_t{};
-    h->impl = new SwbtTorrentHandleImpl{th};
-    *out_handle = h;
-    return SWBT_OK;
-}
-
-swbt_error_code_e swbt_add_torrent_file_with_resume(swbt_session_t* session,
-                                                    const char* torrent_file_path,
-                                                    const char* save_path,
-                                                    const uint8_t* resume_data,
-                                                    int resume_size,
-                                                    swbt_torrent_handle_t** out_handle) {
-    if (!session || !torrent_file_path || !out_handle) return SWBT_ERR_INVALID_ARG;
-    lt::error_code ec;
-    auto ti = std::make_shared<lt::torrent_info>(torrent_file_path, ec);
-    if (ec) return SWBT_ERR_GENERIC;
-    lt::add_torrent_params base;
-    base.ti = std::move(ti);
-    if (save_path && save_path[0] != '\0') base.save_path = save_path;
-    else if (!static_cast<SwbtSessionImpl*>(session->impl)->default_save_path.empty()) base.save_path = static_cast<SwbtSessionImpl*>(session->impl)->default_save_path;
-    else base.save_path = ".";
-    lt::add_torrent_params p = build_add_params_with_resume(base, resume_data, resume_size);
-    lt::torrent_handle th = static_cast<SwbtSessionImpl*>(session->impl)->session->add_torrent(std::move(p), ec);
-    if (ec) return SWBT_ERR_GENERIC;
-    auto h = new swbt_torrent_handle_t{};
-    h->impl = new SwbtTorrentHandleImpl{th};
-    *out_handle = h;
-    return SWBT_OK;
-}
-
-int swbt_session_list_overview(swbt_session_t* session,
-                               swbt_torrent_overview_t* out_items,
-                               int max_count) {
-    if (!session || !out_items || max_count <= 0) return 0;
-    lt::session* s = static_cast<SwbtSessionImpl*>(session->impl)->session.get();
-    std::vector<lt::torrent_handle> v = s->get_torrents();
-    int written = 0;
-    for (auto& th : v) {
-        if (written >= max_count) break;
-        auto& o = out_items[written++];
-        fill_infohash_hex(th, o.info_hash, sizeof(o.info_hash));
-        std::string name;
-        lt::torrent_status st = th.status(lt::torrent_handle::query_name);
-        name = st.name;
-        copy_cstr_safe(o.name, sizeof(o.name), name);
-    }
-    return written;
-}
-
-swbt_error_code_e swbt_session_find_torrent(swbt_session_t* session,
-                                            const char* info_hash_hex,
-                                            swbt_torrent_handle_t** out_handle) {
-    if (!session || !info_hash_hex || !out_handle) return SWBT_ERR_INVALID_ARG;
-    *out_handle = nullptr;
-    lt::session* s = static_cast<SwbtSessionImpl*>(session->impl)->session.get();
-    std::vector<lt::torrent_handle> v = s->get_torrents();
-    for (auto& th : v) {
-        char buf[65] = {0};
-        fill_infohash_hex(th, buf, sizeof(buf));
-        if (std::strcmp(buf, info_hash_hex) == 0) {
-            auto h = new swbt_torrent_handle_t{};
-            h->impl = new SwbtTorrentHandleImpl{th};
-            *out_handle = h;
+swbt_error_code_e swbt_session_find_torrent(swbt_session_t* s, const char* hash, swbt_torrent_handle_t** out) try {
+    if (!s || !hash || !out) return SWBT_ERR_INVALID_ARG;
+    *out = nullptr;
+    std::lock_guard<std::mutex> lock(s->torrents_mutex);
+    for (const auto& [t, entry] : s->torrents) {
+        char id[65];
+        fill_hash(t.info_hashes(), id, sizeof(id));
+        if (std::strcmp(id, hash) == 0) {
+            *out = new swbt_torrent_handle_t{s, entry};
             return SWBT_OK;
         }
     }
     return SWBT_ERR_GENERIC;
+} catch (...) { return SWBT_ERR_GENERIC; }
+
+int64_t swbt_torrent_total_size(swbt_torrent_handle_t* h) {
+    return with_torrent(h, int64_t{0}, [](const auto& t) {
+        auto ti = t.torrent_file();
+        return ti ? ti->total_size() : 0;
+    });
 }
 
-int64_t swbt_torrent_total_size(swbt_torrent_handle_t* handle) {
-    if (!handle) return 0;
-    auto th = static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle;
-    std::shared_ptr<const lt::torrent_info> ti = th.torrent_file();
-    if (!ti) return 0;
-    return ti->total_size();
+int swbt_torrent_file_count(swbt_torrent_handle_t* h) {
+    return with_torrent(h, 0, [](const auto& t) {
+        auto ti = t.torrent_file();
+        return ti ? ti->num_files() : 0;
+    });
 }
 
-int swbt_torrent_file_count(swbt_torrent_handle_t* handle) {
-    if (!handle) return 0;
-    auto th = static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle;
-    std::shared_ptr<const lt::torrent_info> ti = th.torrent_file();
-    if (!ti) return 0;
-    return static_cast<int>(ti->num_files());
+swbt_error_code_e swbt_torrent_file_info(swbt_torrent_handle_t* h, int index, swbt_file_info_t* out) {
+    if (!out || index < 0) return SWBT_ERR_INVALID_ARG;
+    return with_torrent(h, SWBT_ERR_GENERIC, [&](const auto& t) {
+        auto ti = t.torrent_file();
+        if (!ti || index >= ti->num_files()) return SWBT_ERR_INVALID_ARG;
+        const auto& fs = ti->files();
+        lt::file_index_t idx(index);
+        out->index = index;
+        out->size = fs.file_size(idx);
+        out->offset = fs.file_offset(idx);
+        copy_string(out->path, fs.file_path(idx));
+        out->priority = static_cast<int>(t.file_priority(idx));
+        return SWBT_OK;
+    });
 }
 
-swbt_error_code_e swbt_torrent_file_info(swbt_torrent_handle_t* handle,
-                                         int index,
-                                         swbt_file_info_t* out_info) {
-    if (!handle || !out_info || index < 0) return SWBT_ERR_INVALID_ARG;
-    auto th = static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle;
-    std::shared_ptr<const lt::torrent_info> ti = th.torrent_file();
-    if (!ti) return SWBT_ERR_GENERIC;
-    if (index >= ti->num_files()) return SWBT_ERR_INVALID_ARG;
-    const lt::file_storage& fs = ti->files();
-    lt::file_index_t idx(index);
-    out_info->index = index;
-    out_info->size = fs.file_size(idx);
-    out_info->offset = fs.file_offset(idx);
-    copy_cstr_safe(out_info->path, sizeof(out_info->path), fs.file_path(idx));
-    // get priority
-    int prio = static_cast<int>(th.file_priority(idx));
-    out_info->priority = prio;
-    return SWBT_OK;
+void swbt_torrent_set_file_priority(swbt_torrent_handle_t* h, int index, int priority) {
+    if (index < 0 || priority < 0 || priority > 7) return;
+    with_torrent(h, [&](const auto& t) {
+        auto ti = t.torrent_file();
+        if (ti && index < ti->num_files())
+            t.file_priority(lt::file_index_t(index), lt::download_priority_t(priority));
+    });
 }
 
-void swbt_torrent_set_file_priority(swbt_torrent_handle_t* handle,
-                                    int index,
-                                    int priority) {
-    if (!handle || index < 0) return;
-    auto th = static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle;
-    th.file_priority(lt::file_index_t(index), lt::download_priority_t(priority));
+swbt_error_code_e swbt_torrent_move_storage(swbt_torrent_handle_t* h, const char* path) {
+    if (!path || !*path) return SWBT_ERR_INVALID_ARG;
+    return with_torrent(h, SWBT_ERR_GENERIC, [&](const auto& t) {
+        t.move_storage(path, lt::move_flags_t::always_replace_files);
+        return SWBT_OK;
+    });
 }
 
-int swbt_session_poll_alerts(swbt_session_t* session,
-                              int timeout_ms,
-                              swbt_alert_t* out_alerts,
-                              int max_count) {
-    if (!session || !out_alerts || max_count <= 0) return 0;
-    lt::session* s = static_cast<SwbtSessionImpl*>(session->impl)->session.get();
-    s->wait_for_alert(lt::milliseconds(timeout_ms));
-    std::vector<lt::alert*> alerts;
-    s->pop_alerts(&alerts);
-    int written = 0;
-    for (lt::alert* a : alerts) {
-        if (written >= max_count) break;
-        swbt_alert_t* out = &out_alerts[written];
-        bool matched = false;
-        if (auto* fin = lt::alert_cast<lt::torrent_finished_alert>(a)) {
-            out->type = SWBT_ALERT_TORRENT_FINISHED;
-            fill_infohash_hex(fin->handle, out->info_hash, sizeof(out->info_hash));
-            out->error_code = 0;
-            copy_cstr_safe(out->message, sizeof(out->message), a->message());
-            matched = true;
-        } else if (auto* md = lt::alert_cast<lt::metadata_received_alert>(a)) {
-            out->type = SWBT_ALERT_METADATA_RECEIVED;
-            fill_infohash_hex(md->handle, out->info_hash, sizeof(out->info_hash));
-            out->error_code = 0;
-            copy_cstr_safe(out->message, sizeof(out->message), a->message());
-            matched = true;
-        } else if (auto* te = lt::alert_cast<lt::torrent_error_alert>(a)) {
-            out->type = SWBT_ALERT_TORRENT_ERROR;
-            fill_infohash_hex(te->handle, out->info_hash, sizeof(out->info_hash));
-            out->error_code = te->error.value();
-            copy_cstr_safe(out->message, sizeof(out->message), te->error.message());
-            matched = true;
-        } else if (auto* tr = lt::alert_cast<lt::tracker_error_alert>(a)) {
-            out->type = SWBT_ALERT_TRACKER_ERROR;
-            fill_infohash_hex(tr->handle, out->info_hash, sizeof(out->info_hash));
-            out->error_code = tr->error.value();
-            copy_cstr_safe(out->message, sizeof(out->message), tr->error.message());
-            matched = true;
-        }
-        if (matched) {
-            ++written;
-        }
-    }
-    return written;
-}
-
-swbt_error_code_e swbt_torrent_move_storage(swbt_torrent_handle_t* handle,
-                                            const char* new_path) {
-    if (!handle || !new_path) return SWBT_ERR_INVALID_ARG;
-    static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle.move_storage(new_path, lt::move_flags_t::always_replace_files);
-    return SWBT_OK;
-}
-
-void swbt_session_set_rate_limits(swbt_session_t* session,
-                                  int download_rate,
-                                  int upload_rate) {
-    if (!session) return;
+void swbt_session_set_rate_limits(swbt_session_t* s, int download, int upload) try {
+    if (!s) return;
     lt::settings_pack p;
-    if (download_rate >= 0) p.set_int(lt::settings_pack::download_rate_limit, download_rate);
-    if (upload_rate >= 0) p.set_int(lt::settings_pack::upload_rate_limit, upload_rate);
-    static_cast<SwbtSessionImpl*>(session->impl)->session->apply_settings(p);
+    if (download >= 0) p.set_int(lt::settings_pack::download_rate_limit, download);
+    if (upload >= 0) p.set_int(lt::settings_pack::upload_rate_limit, upload);
+    s->session.apply_settings(p);
+} catch (...) {}
+
+void swbt_torrent_set_rate_limits(swbt_torrent_handle_t* h, int download, int upload) {
+    with_torrent(h, [&](const auto& t) {
+        if (download >= 0) t.set_download_limit(download);
+        if (upload >= 0) t.set_upload_limit(upload);
+    });
 }
 
-void swbt_torrent_set_rate_limits(swbt_torrent_handle_t* handle,
-                                  int download_rate,
-                                  int upload_rate) {
-    if (!handle) return;
-    auto th = static_cast<SwbtTorrentHandleImpl*>(handle->impl)->handle;
-    if (download_rate >= 0) th.set_download_limit(download_rate);
-    if (upload_rate >= 0) th.set_upload_limit(upload_rate);
-}
-
-#else // non-macOS (stubs)
-
-swbt_session_t* swbt_session_new(const swbt_session_config_t* /*config*/) {
-    return new swbt_session_t{};
-}
-
-void swbt_session_free(swbt_session_t* session) {
-    delete session;
-}
-
-swbt_error_code_e swbt_add_magnet(swbt_session_t* /*session*/, const char* /*magnet_uri*/, const char* /*save_path*/, swbt_torrent_handle_t** out_handle) {
-    if (out_handle) *out_handle = nullptr;
-    return SWBT_ERR_GENERIC;
-}
-
-swbt_error_code_e swbt_add_torrent_file(swbt_session_t* /*session*/, const char* /*torrent_file_path*/, const char* /*save_path*/, swbt_torrent_handle_t** out_handle) {
-    if (out_handle) *out_handle = nullptr;
-    return SWBT_ERR_GENERIC;
-}
-
-void swbt_remove_torrent(swbt_session_t* /*session*/, swbt_torrent_handle_t* handle, int /*with_data*/) {
-    delete handle;
-}
-
-void swbt_torrent_pause(swbt_torrent_handle_t* /*handle*/) {}
-void swbt_torrent_resume(swbt_torrent_handle_t* /*handle*/) {}
-void swbt_torrent_force_reannounce(swbt_torrent_handle_t* /*handle*/) {}
-
-swbt_error_code_e swbt_torrent_status(swbt_torrent_handle_t* /*handle*/, swbt_torrent_status_t* out_status) {
-    if (!out_status) return SWBT_ERR_INVALID_ARG;
-    *out_status = swbt_torrent_status_t{0};
-    return SWBT_OK;
-}
-
-void swbt_session_post_torrent_updates(swbt_session_t* /*session*/) {}
-
-int swbt_session_poll_updates(swbt_session_t* /*session*/, int /*timeout_ms*/, swbt_torrent_status_t* /*out_statuses*/, int /*max_count*/) {
-    return 0;
-}
-
-#endif // platform guard
-
-
+#else
+// No native backend on iOS. A null session makes Swift fail immediately.
+swbt_session_t* swbt_session_new(const swbt_session_config_t*) { return nullptr; }
+void swbt_session_free(swbt_session_t*) {}
+void swbt_torrent_handle_free(swbt_torrent_handle_t*) {}
+swbt_error_code_e swbt_add_magnet(swbt_session_t*, const char*, const char*, swbt_torrent_handle_t**) { return SWBT_ERR_GENERIC; }
+swbt_error_code_e swbt_add_torrent_file(swbt_session_t*, const char*, const char*, swbt_torrent_handle_t**) { return SWBT_ERR_GENERIC; }
+swbt_error_code_e swbt_add_magnet_with_resume(swbt_session_t*, const char*, const char*, const uint8_t*, int, swbt_torrent_handle_t**) { return SWBT_ERR_GENERIC; }
+swbt_error_code_e swbt_add_torrent_file_with_resume(swbt_session_t*, const char*, const char*, const uint8_t*, int, swbt_torrent_handle_t**) { return SWBT_ERR_GENERIC; }
+void swbt_remove_torrent(swbt_session_t*, swbt_torrent_handle_t*, int) {}
+void swbt_torrent_pause(swbt_torrent_handle_t*) {}
+void swbt_torrent_resume(swbt_torrent_handle_t*) {}
+void swbt_torrent_force_reannounce(swbt_torrent_handle_t*) {}
+swbt_error_code_e swbt_torrent_status(swbt_torrent_handle_t*, swbt_torrent_status_t*) { return SWBT_ERR_GENERIC; }
+void swbt_session_post_torrent_updates(swbt_session_t*) {}
+int swbt_session_poll_updates(swbt_session_t*, int, swbt_torrent_status_t*, int) { return 0; }
+swbt_error_code_e swbt_torrent_infohash(swbt_torrent_handle_t*, char*, int) { return SWBT_ERR_GENERIC; }
+void swbt_torrent_save_resume(swbt_torrent_handle_t*) {}
+int swbt_session_poll_resume(swbt_session_t*, int, swbt_resume_data_t*, int) { return 0; }
+void swbt_resume_data_free(swbt_resume_data_t*, int) {}
+int swbt_session_torrent_count(swbt_session_t*) { return 0; }
+int swbt_session_list_overview(swbt_session_t*, swbt_torrent_overview_t*, int) { return 0; }
+swbt_error_code_e swbt_session_find_torrent(swbt_session_t*, const char*, swbt_torrent_handle_t**) { return SWBT_ERR_GENERIC; }
+int64_t swbt_torrent_total_size(swbt_torrent_handle_t*) { return 0; }
+int swbt_torrent_file_count(swbt_torrent_handle_t*) { return 0; }
+swbt_error_code_e swbt_torrent_file_info(swbt_torrent_handle_t*, int, swbt_file_info_t*) { return SWBT_ERR_GENERIC; }
+void swbt_torrent_set_file_priority(swbt_torrent_handle_t*, int, int) {}
+int swbt_session_poll_alerts(swbt_session_t*, int, swbt_alert_t*, int) { return 0; }
+swbt_error_code_e swbt_torrent_move_storage(swbt_torrent_handle_t*, const char*) { return SWBT_ERR_GENERIC; }
+void swbt_session_set_rate_limits(swbt_session_t*, int, int) {}
+void swbt_torrent_set_rate_limits(swbt_torrent_handle_t*, int, int) {}
+#endif

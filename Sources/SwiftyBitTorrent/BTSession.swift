@@ -1,309 +1,229 @@
 import Foundation
 import SwiftyBitTorrentCore
 
+private func string<T>(from field: T) -> String {
+    withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+}
+
+private func delay(milliseconds: Int) async throws {
+    try await Task.sleep(nanoseconds: UInt64(max(1, Int32(clamping: milliseconds))) * 1_000_000)
+}
+
+private func rate(_ value: Int?) -> Int32 {
+    Int32(clamping: value ?? -1)
+}
+
+private extension BTTorrentStatus {
+    init(_ status: swbt_torrent_status_t) {
+        let state: BTTorrentState
+        switch status.state {
+        case SWBT_CHECKING: state = .checking
+        case SWBT_DOWNLOADING: state = .downloading
+        case SWBT_FINISHED: state = .finished
+        case SWBT_SEEDING: state = .seeding
+        case SWBT_PAUSED: state = .paused
+        case SWBT_QUEUED: state = .queued
+        case SWBT_ERROR: state = .error
+        default: state = .unknown
+        }
+        self.init(
+            progress: status.progress, downloadRate: status.download_rate, uploadRate: status.upload_rate,
+            totalDownloaded: status.total_downloaded, totalUploaded: status.total_uploaded,
+            numPeers: Int(status.num_peers), numSeeds: Int(status.num_seeds), state: state,
+            hasMetadata: status.has_metadata != 0, id: string(from: status.info_hash),
+            name: string(from: status.name)
+        )
+    }
+}
+
+// The pointer is immutable. The core synchronizes handle ownership and alert queues.
 @available(iOS 13.0, macOS 13.0, *)
-public final class BTSession {
-    private var raw: UnsafeMutablePointer<swbt_session_t>?
-    private let eventQueue = DispatchQueue(label: "swiftybt.session.events")
+public final class BTSession: @unchecked Sendable {
+    private let raw: OpaquePointer?
+    private let postStatusIntervalMs: Int
 
     public init(config: BTSessionConfig = .init()) {
-        var savePathCString: [CChar]? = config.savePath?.path.cString(using: .utf8)
-        let savePtr: UnsafePointer<CChar>? = savePathCString?.withUnsafeMutableBufferPointer { buf in
-            UnsafePointer<CChar>(buf.baseAddress)
+        postStatusIntervalMs = config.postStatusIntervalMs
+        let path = config.savePath?.path ?? ""
+        guard !path.utf8.contains(0), config.savePath?.isFileURL != false,
+              (0...65535).contains(config.listenPort) else {
+            raw = nil
+            return
         }
-        var c = swbt_session_config_t(
-            save_path: savePtr,
-            listen_port: Int32(config.listenPort),
-            enable_dht: config.enableDHT ? 1 : 0,
-            enable_lsd: config.enableLSD ? 1 : 0,
-            enable_upnp: config.enableUPnP ? 1 : 0,
-            enable_natpmp: config.enableNATPMP ? 1 : 0,
-            download_rate_limit: Int32(config.downloadRateLimit ?? 0),
-            upload_rate_limit: Int32(config.uploadRateLimit ?? 0),
-            post_status_interval_ms: Int32(config.postStatusIntervalMs)
-        )
-
-        self.raw = swbt_session_new(&c)
+        raw = path.withCString { savePath in
+            var c = swbt_session_config_t(
+                save_path: savePath, listen_port: Int32(config.listenPort),
+                enable_dht: config.enableDHT ? 1 : 0, enable_lsd: config.enableLSD ? 1 : 0,
+                enable_upnp: config.enableUPnP ? 1 : 0, enable_natpmp: config.enableNATPMP ? 1 : 0,
+                download_rate_limit: rate(config.downloadRateLimit),
+                upload_rate_limit: rate(config.uploadRateLimit)
+            )
+            return swbt_session_new(&c)
+        }
     }
 
-    deinit {
-        if let raw { swbt_session_free(raw) }
-    }
+    deinit { swbt_session_free(raw) }
 
-    @available(iOS 13.0, macOS 13.0, *)
     public func addTorrent(magnet: String, savePath: URL? = nil) async throws -> BTTorrent {
-        guard let raw else { throw NSError(domain: "SwiftyBT", code: -1) }
-        var handlePtr: UnsafeMutablePointer<swbt_torrent_handle_t>? = nil
-        let code = magnet.withCString { m in
-            savePath?.path.withCString { s in
-                swbt_add_magnet(raw, m, s, &handlePtr)
-            } ?? swbt_add_magnet(raw, m, nil, &handlePtr)
-        }
-        guard code == SWBT_OK, let hp = handlePtr else { throw NSError(domain: "SwiftyBT", code: Int(code.rawValue)) }
-        return BTTorrent(handle: hp)
+        try await addTorrent(magnet: magnet, resumeData: nil, savePath: savePath)
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
     public func addTorrent(magnet: String, resumeData: Data?, savePath: URL? = nil) async throws -> BTTorrent {
-        guard let raw else { throw NSError(domain: "SwiftyBT", code: -1) }
-        var handlePtr: UnsafeMutablePointer<swbt_torrent_handle_t>? = nil
-        let code = magnet.withCString { m in
-            if let rd = resumeData {
-                return rd.withUnsafeBytes { rb in
-                    let base = rb.baseAddress?.assumingMemoryBound(to: UInt8.self)
-                    return savePath?.path.withCString { s in
-                        swbt_add_magnet_with_resume(raw, m, s, base, Int32(rb.count), &handlePtr)
-                    } ?? swbt_add_magnet_with_resume(raw, m, nil, base, Int32(rb.count), &handlePtr)
-                }
-            } else {
-                return savePath?.path.withCString { s in
-                    swbt_add_magnet(raw, m, s, &handlePtr)
-                } ?? swbt_add_magnet(raw, m, nil, &handlePtr)
-            }
-        }
-        guard code == SWBT_OK, let hp = handlePtr else { throw NSError(domain: "SwiftyBT", code: Int(code.rawValue)) }
-        return BTTorrent(handle: hp)
+        try add(magnet, isMagnet: true, resumeData: resumeData, savePath: savePath)
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
     public func addTorrent(fileURL: URL, savePath: URL? = nil) async throws -> BTTorrent {
-        guard let raw else { throw NSError(domain: "SwiftyBT", code: -1) }
-        var handlePtr: UnsafeMutablePointer<swbt_torrent_handle_t>? = nil
-        let code = fileURL.path.withCString { p in
-            savePath?.path.withCString { s in
-                swbt_add_torrent_file(raw, p, s, &handlePtr)
-            } ?? swbt_add_torrent_file(raw, p, nil, &handlePtr)
-        }
-        guard code == SWBT_OK, let hp = handlePtr else { throw NSError(domain: "SwiftyBT", code: Int(code.rawValue)) }
-        return BTTorrent(handle: hp)
+        try await addTorrent(fileURL: fileURL, resumeData: nil, savePath: savePath)
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
     public func addTorrent(fileURL: URL, resumeData: Data?, savePath: URL? = nil) async throws -> BTTorrent {
-        guard let raw else { throw NSError(domain: "SwiftyBT", code: -1) }
-        var handlePtr: UnsafeMutablePointer<swbt_torrent_handle_t>? = nil
-        let code = fileURL.path.withCString { p in
-            if let rd = resumeData {
-                return rd.withUnsafeBytes { rb in
-                    let base = rb.baseAddress?.assumingMemoryBound(to: UInt8.self)
-                    return savePath?.path.withCString { s in
-                        swbt_add_torrent_file_with_resume(raw, p, s, base, Int32(rb.count), &handlePtr)
-                    } ?? swbt_add_torrent_file_with_resume(raw, p, nil, base, Int32(rb.count), &handlePtr)
-                }
-            } else {
-                return savePath?.path.withCString { s in
-                    swbt_add_torrent_file(raw, p, s, &handlePtr)
-                } ?? swbt_add_torrent_file(raw, p, nil, &handlePtr)
-            }
-        }
-        guard code == SWBT_OK, let hp = handlePtr else { throw NSError(domain: "SwiftyBT", code: Int(code.rawValue)) }
-        return BTTorrent(handle: hp)
+        guard fileURL.isFileURL else { throw Self.invalidArgument }
+        return try add(fileURL.path, isMagnet: false, resumeData: resumeData, savePath: savePath)
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
+    private static var invalidArgument: NSError {
+        NSError(domain: "SwiftyBT", code: Int(SWBT_ERR_INVALID_ARG.rawValue),
+                userInfo: [NSLocalizedDescriptionKey: "Invalid torrent source, save path or resume data."])
+    }
+
+    private func add(_ source: String, isMagnet: Bool, resumeData: Data?, savePath: URL?) throws -> BTTorrent {
+        guard let raw else {
+            throw NSError(domain: "SwiftyBT", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "Session unavailable. Check the configuration and platform support."
+            ])
+        }
+        let path = savePath?.path ?? ""
+        guard !source.isEmpty, !source.utf8.contains(0), !path.utf8.contains(0),
+              savePath?.isFileURL != false, let size = Int32(exactly: resumeData?.count ?? 0)
+        else { throw Self.invalidArgument }
+
+        var handle: OpaquePointer?
+        let add = isMagnet ? swbt_add_magnet_with_resume : swbt_add_torrent_file_with_resume
+        let code = (resumeData ?? Data()).withUnsafeBytes { bytes in
+            add(raw, source, path, bytes.bindMemory(to: UInt8.self).baseAddress, size, &handle)
+        }
+        if code == SWBT_ERR_INVALID_ARG { throw Self.invalidArgument }
+        guard code == SWBT_OK, let handle else {
+            let message = isMagnet ? "Failed to add magnet link." : "Failed to load torrent file at \(source)."
+            throw NSError(domain: "SwiftyBT", code: Int(code.rawValue),
+                          userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        return BTTorrent(session: self, handle: handle)
+    }
+
     public func removeTorrent(_ torrent: BTTorrent, withData: Bool = false) async {
-        guard let raw else { return }
+        guard torrent.session === self else { return }
         swbt_remove_torrent(raw, torrent.handle, withData ? 1 : 0)
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
     public func listTorrents(max: Int = 1024) -> [BTTorrentOverview] {
-        guard let raw else { return [] }
-        var buffer = Array(repeating: swbt_torrent_overview_t(), count: max)
-        let n = buffer.withUnsafeMutableBufferPointer { buf in
-            swbt_session_list_overview(raw, buf.baseAddress, Int32(max))
-        }
-        if n <= 0 { return [] }
-        return (0..<Int(n)).map { i in
-            var o = buffer[i]
-            let id = withUnsafePointer(to: &o.info_hash) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-            }
-            let name = withUnsafePointer(to: &o.name) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-            }
-            return BTTorrentOverview(id: id, name: name)
+        guard let raw, max > 0 else { return [] }
+        let capacity = min(max, Int(swbt_session_torrent_count(raw)))
+        guard capacity > 0 else { return [] }
+        var buffer = Array(repeating: swbt_torrent_overview_t(), count: capacity)
+        let n = swbt_session_list_overview(raw, &buffer, Int32(capacity))
+        return buffer.prefix(Int(n)).map {
+            BTTorrentOverview(id: string(from: $0.info_hash), name: string(from: $0.name))
         }
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
     public func alertsStream(pollIntervalMs: Int = 500, batch: Int = 256) -> AsyncStream<[BTAlert]> {
-        AsyncStream { continuation in
-            let task = Task {
-                var buffer = Array(repeating: swbt_alert_t(), count: batch)
-                while !Task.isCancelled {
-                    if let raw {
-                        let n = buffer.withUnsafeMutableBufferPointer { buf in
-                            swbt_session_poll_alerts(raw, Int32(pollIntervalMs), buf.baseAddress, Int32(batch))
-                        }
-                        if n > 0 {
-                            let mapped: [BTAlert] = (0..<Int(n)).map { i in
-                                var a = buffer[i]
-                                let id = withUnsafePointer(to: &a.info_hash) { ptr in
-                                    ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-                                }
-                                let message = withUnsafePointer(to: &a.message) { ptr in
-                                    ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-                                }
-                                return BTAlert(type: BTAlertType(rawValue: Int(a.type.rawValue)) ?? .torrentError, id: id, errorCode: Int(a.error_code), message: message)
-                            }
-                            continuation.yield(mapped)
-                        }
+        AsyncStream(unfolding: { [self] in
+            guard raw != nil, batch > 0 else { return nil }
+            let capacity = min(batch, 4096)
+            var buffer = Array(repeating: swbt_alert_t(), count: capacity)
+            while !Task.isCancelled {
+                let n = swbt_session_poll_alerts(raw, 0, &buffer, Int32(capacity))
+                if n > 0 {
+                    return buffer.prefix(Int(n)).map {
+                        BTAlert(type: BTAlertType(rawValue: Int($0.type.rawValue)) ?? .torrentError,
+                                id: string(from: $0.info_hash), errorCode: Int($0.error_code),
+                                message: string(from: $0.message))
                     }
                 }
-                continuation.finish()
+                do { try await delay(milliseconds: pollIntervalMs) } catch { return nil }
             }
-            continuation.onTermination = { _ in task.cancel() }
-        }
+            return nil
+        })
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
     public func pollResumeData(timeoutMs: Int = 1000, batch: Int = 128) -> [BTResumeDataItem] {
-        guard let raw else { return [] }
-        var buffer = Array(repeating: swbt_resume_data_t(), count: batch)
-        let n = buffer.withUnsafeMutableBufferPointer { buf in
-            swbt_session_poll_resume(raw, Int32(timeoutMs), buf.baseAddress, Int32(batch))
+        guard let raw, batch > 0 else { return [] }
+        let capacity = min(batch, 4096)
+        var buffer = Array(repeating: swbt_resume_data_t(), count: capacity)
+        let n = swbt_session_poll_resume(raw, Int32(clamping: max(0, timeoutMs)), &buffer, Int32(capacity))
+        defer { swbt_resume_data_free(&buffer, n) }
+        return buffer.prefix(Int(n)).compactMap {
+            guard let data = $0.data, $0.size > 0 else { return nil }
+            return BTResumeDataItem(id: string(from: $0.info_hash), data: Data(bytes: data, count: Int($0.size)))
         }
-        var result: [BTResumeDataItem] = []
-        if n > 0 {
-            result.reserveCapacity(Int(n))
-            for i in 0..<Int(n) {
-                var it = buffer[i]
-                let id = withUnsafePointer(to: &it.info_hash) { ptr in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-                }
-                let data = Data(bytes: it.data, count: Int(it.size))
-                result.append(BTResumeDataItem(id: id, data: data))
-            }
-            // free buffers
-            buffer.withUnsafeMutableBufferPointer { buf in
-                swbt_resume_data_free(buf.baseAddress, Int32(n))
-            }
-        }
-        return result
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
     public func setRateLimits(download: Int?, upload: Int?) {
-        guard let raw else { return }
-        swbt_session_set_rate_limits(raw, Int32(download ?? -1), Int32(upload ?? -1))
+        swbt_session_set_rate_limits(raw, rate(download), rate(upload))
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
-    public func statusUpdatesStream(intervalMs: Int = 1000, batch: Int = 256) -> AsyncStream<[BTTorrentStatus]> {
-        AsyncStream { continuation in
-            let task = Task {
-                var buffer = Array(repeating: swbt_torrent_status_t(), count: batch)
-                while !Task.isCancelled {
-                    if let raw {
-                        swbt_session_post_torrent_updates(raw)
-                        let n = buffer.withUnsafeMutableBufferPointer { buf in
-                            swbt_session_poll_updates(raw, Int32(intervalMs), buf.baseAddress, Int32(batch))
-                        }
-                        if n > 0 {
-                            let mapped: [BTTorrentStatus] = (0..<Int(n)).map { i in
-                                var s = buffer[i]
-                                let st: BTTorrentState
-                                switch s.state {
-                                case 0, 6: st = .checking
-                                case 1, 2: st = .downloading
-                                case 3:    st = .downloading
-                                case 4:    st = .seeding
-                                default:   st = .unknown
-                                }
-                                let id = withUnsafePointer(to: &s.info_hash) { ptr in
-                                    ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-                                }
-                                let name = withUnsafePointer(to: &s.name) { ptr in
-                                    ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-                                }
-                                return BTTorrentStatus(
-                                    progress: s.progress,
-                                    downloadRate: s.download_rate,
-                                    uploadRate: s.upload_rate,
-                                    totalDownloaded: s.total_downloaded,
-                                    totalUploaded: s.total_uploaded,
-                                    numPeers: Int(s.num_peers),
-                                    numSeeds: Int(s.num_seeds),
-                                    state: st,
-                                    hasMetadata: s.has_metadata != 0,
-                                    id: id,
-                                    name: name
-                                )
-                            }
-                            continuation.yield(mapped)
-                        }
-                    }
-                }
-                continuation.finish()
+    public func statusUpdatesStream(batch: Int = 256) -> AsyncStream<[BTTorrentStatus]> {
+        statusUpdatesStream(intervalMs: postStatusIntervalMs, batch: batch)
+    }
+
+    public func statusUpdatesStream(intervalMs: Int, batch: Int = 256) -> AsyncStream<[BTTorrentStatus]> {
+        AsyncStream(unfolding: { [self] in
+            guard raw != nil, batch > 0 else { return nil }
+            let capacity = min(batch, 4096)
+            var buffer = Array(repeating: swbt_torrent_status_t(), count: capacity)
+            while !Task.isCancelled {
+                let n = swbt_session_poll_updates(raw, 0, &buffer, Int32(capacity))
+                if n > 0 { return buffer.prefix(Int(n)).map(BTTorrentStatus.init) }
+                swbt_session_post_torrent_updates(raw)
+                do { try await delay(milliseconds: intervalMs) } catch { return nil }
             }
-            continuation.onTermination = { _ in task.cancel() }
-        }
+            return nil
+        })
     }
 }
 
 @available(iOS 13.0, macOS 13.0, *)
-public final class BTTorrent {
-    fileprivate let handle: UnsafeMutablePointer<swbt_torrent_handle_t>
+public final class BTTorrent: @unchecked Sendable {
+    fileprivate let session: BTSession
+    fileprivate let handle: OpaquePointer
 
-    init(handle: UnsafeMutablePointer<swbt_torrent_handle_t>) {
+    fileprivate init(session: BTSession, handle: OpaquePointer) {
+        self.session = session
         self.handle = handle
     }
 
-    deinit {
-        // Freed via remove. If leaked, core stub will free on remove only.
-    }
+    deinit { swbt_torrent_handle_free(handle) }
 
     public func pause() { swbt_torrent_pause(handle) }
     public func resume() { swbt_torrent_resume(handle) }
     public func forceReannounce() { swbt_torrent_force_reannounce(handle) }
 
+    private func snapshot() -> BTTorrentStatus? {
+        var value = swbt_torrent_status_t()
+        guard swbt_torrent_status(handle, &value) == SWBT_OK else { return nil }
+        return BTTorrentStatus(value)
+    }
+
     public func status() -> BTTorrentStatus {
-        var cstatus = swbt_torrent_status_t()
-        _ = swbt_torrent_status(handle, &cstatus)
-        let mappedState: BTTorrentState
-        switch cstatus.state {
-        case 0, 6: mappedState = .checking           // checking_files / checking_resume_data
-        case 1, 2: mappedState = .downloading        // downloading_metadata / downloading
-        case 3:     mappedState = .downloading        // finished (not yet seeding)
-        case 4:     mappedState = .seeding
-        default:    mappedState = .unknown
-        }
-        let id = withUnsafePointer(to: &cstatus.info_hash) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-        }
-        let name = withUnsafePointer(to: &cstatus.name) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-        }
-        return BTTorrentStatus(
-            progress: cstatus.progress,
-            downloadRate: cstatus.download_rate,
-            uploadRate: cstatus.upload_rate,
-            totalDownloaded: cstatus.total_downloaded,
-            totalUploaded: cstatus.total_uploaded,
-            numPeers: Int(cstatus.num_peers),
-            numSeeds: Int(cstatus.num_seeds),
-            state: mappedState,
-            hasMetadata: cstatus.has_metadata != 0,
-            id: id,
-            name: name
-        )
+        snapshot() ?? BTTorrentStatus(swbt_torrent_status_t())
     }
 
-    @available(iOS 13.0, macOS 13.0, *)
-    public func currentStatus() async -> BTTorrentStatus {
-        status()
-    }
+    public func currentStatus() async -> BTTorrentStatus { status() }
 
-    @available(iOS 13.0, macOS 13.0, *)
     public func statusStream(intervalSeconds: Double = 1.0) -> AsyncStream<BTTorrentStatus> {
-        AsyncStream { continuation in
-            let task = Task {
-                while !Task.isCancelled {
-                    continuation.yield(self.status())
-                    try? await Task.sleep(nanoseconds: UInt64(intervalSeconds * 1_000_000_000))
-                }
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            guard intervalSeconds.isFinite, intervalSeconds > 0 else {
                 continuation.finish()
+                return
+            }
+            let ns = UInt64(min(max(intervalSeconds, 0.001), Double(Int32.max)) * 1_000_000_000)
+            let task = Task {
+                defer { continuation.finish() }
+                while !Task.isCancelled, let status = snapshot() {
+                    continuation.yield(status)
+                    do { try await Task.sleep(nanoseconds: ns) } catch { return }
+                }
             }
             continuation.onTermination = { _ in task.cancel() }
         }
@@ -312,41 +232,32 @@ public final class BTTorrent {
     public func id() -> String {
         var buf = [CChar](repeating: 0, count: 65)
         _ = swbt_torrent_infohash(handle, &buf, 65)
-        return String(cString: buf)
+        return buf.withUnsafeBytes { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
     }
 
     public func saveResumeData() { swbt_torrent_save_resume(handle) }
-
     public func totalSize() -> Int64 { swbt_torrent_total_size(handle) }
 
     public func files() -> [BTFileInfo] {
-        let count = Int(swbt_torrent_file_count(handle))
-        guard count > 0 else { return [] }
-        var result: [BTFileInfo] = []
-        result.reserveCapacity(count)
-        for i in 0..<count {
+        (0..<swbt_torrent_file_count(handle)).compactMap { i in
             var fi = swbt_file_info_t()
-            if swbt_torrent_file_info(handle, Int32(i), &fi) == SWBT_OK {
-                let path = withUnsafePointer(to: &fi.path) { ptr in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-                }
-                result.append(BTFileInfo(index: Int(fi.index), size: fi.size, offset: fi.offset, path: path, priority: Int(fi.priority)))
-            }
+            guard swbt_torrent_file_info(handle, i, &fi) == SWBT_OK else { return nil }
+            return BTFileInfo(index: Int(fi.index), size: fi.size, offset: fi.offset,
+                              path: string(from: fi.path), priority: Int(fi.priority))
         }
-        return result
     }
 
     public func setFilePriority(index: Int, priority: Int) {
-        swbt_torrent_set_file_priority(handle, Int32(index), Int32(priority))
+        guard let index = Int32(exactly: index), (0...7).contains(priority) else { return }
+        swbt_torrent_set_file_priority(handle, index, Int32(priority))
     }
 
     public func moveStorage(to newPath: URL) {
-        newPath.path.withCString { p in _ = swbt_torrent_move_storage(handle, p) }
+        guard newPath.isFileURL, !newPath.path.utf8.contains(0) else { return }
+        _ = swbt_torrent_move_storage(handle, newPath.path)
     }
 
     public func setRateLimits(download: Int?, upload: Int?) {
-        swbt_torrent_set_rate_limits(handle, Int32(download ?? -1), Int32(upload ?? -1))
+        swbt_torrent_set_rate_limits(handle, rate(download), rate(upload))
     }
 }
-
-

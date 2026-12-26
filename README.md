@@ -1,29 +1,42 @@
-![Version](https://img.shields.io/badge/version-1.0-blue)
-![Swift](https://img.shields.io/badge/Swift-6.0%2B-orange)
-![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)
+# SwiftyBitTorrent v1.0
 
-## SwiftyBitTorrent
+A Swift wrapper around [libtorrent Rasterbar](https://github.com/arvidn/libtorrent) with a command-line client. Add magnet links and local torrent files, stream progress and alerts, set file priorities and bandwidth limits, and save or restore transfer state.
 
- Thin Swift wrapper around [arvidn/libtorrent](https://github.com/arvidn/libtorrent) (Rasterbar) with an optional macOS CLI tool.
+## Requirements
 
-### Features
-- **Swift library**: minimal API for starting a session, adding torrents by file or magnet, removing/pause/resume, querying torrent status
-- **Async/await first**: async operations and AsyncStream-based status updates
-- **CLI tool** (`clt-swiftybt`): add one or many .torrent or magnet links, watch progress, peers/seeds, speeds; configurable download directory
+- Swift 5.9 or later and libtorrent Rasterbar 2.0.x.
+- macOS 13+ or Linux for downloads and the CLI.
+- The library also builds for iOS 13+ with a stub backend. Adding a torrent throws and session streams finish immediately on that platform.
 
-### Requirements
-- **Swift 5.9+** (Xcode 15+) and **macOS 13+** for async/await in the public API
-- Libtorrent (Rasterbar) 2.0.x installed on the system
-  - macOS (Homebrew): `brew install libtorrent-rasterbar`
-  - Linux (Ubuntu/Debian): `sudo apt install libtorrent-rasterbar-dev pkg-config`  
-    Depending on your repo, the package may be named `libtorrent-rasterbar2.0-dev`.
+On macOS install the native dependencies with Homebrew.
 
-Notes
-- The CLI target is macOS-only. Building it for iOS is not supported.
-- The library is annotated with `@available(iOS 13.0, macOS 13.0, *)` for async APIs.
+```sh
+brew install libtorrent-rasterbar boost
+```
 
-### Installation (as a dependency)
-Add to your `Package.swift`:
+The package searches the standard Apple Silicon and Intel Homebrew prefixes. The installed dylib can require a newer macOS version than the package minimum. For older deployment targets, use a compatible build of libtorrent.
+
+On Ubuntu or Debian with libtorrent 2.0 packages, install the development headers and check that pkg-config can find them.
+
+```sh
+sudo apt update
+sudo apt install libtorrent-rasterbar-dev pkg-config
+pkg-config --modversion libtorrent-rasterbar
+```
+
+## Build and test
+
+```sh
+swift build
+swift test
+swift run clt-swiftybt --help
+```
+
+The tests use local fixtures and synthetic magnets with peer discovery and automatic port mapping disabled. They require no public torrent downloads.
+
+## Swift Package Manager
+
+After installing the native dependencies, add the package and library product to your manifest.
 
 ```swift
 // swift-tools-version: 5.9
@@ -31,13 +44,13 @@ import PackageDescription
 
 let package = Package(
     name: "YourApp",
-    platforms: [ .macOS(.v13), .iOS(.v13) ],
+    platforms: [.macOS(.v13)],
     dependencies: [
-        .package(url: "https://github.com/your-org-or-user/SwiftyLibTorrent.git", branch: "main")
+        .package(url: "https://github.com/jowtheshiba/SwiftyLibTorrent.git", branch: "main")
     ],
     targets: [
-        .target(
-            name: "YourAppTarget",
+        .executableTarget(
+            name: "YourApp",
             dependencies: [
                 .product(name: "SwiftyBitTorrent", package: "SwiftyLibTorrent")
             ]
@@ -46,114 +59,56 @@ let package = Package(
 )
 ```
 
-Then: `brew install libtorrent-rasterbar` (for macOS builds).
+## Command-line client
 
-### Build from source
-```bash
-brew install libtorrent-rasterbar
-swift build
+```sh
+swift run clt-swiftybt /path/to/file.torrent
+swift run clt-swiftybt --dir /path/to/output "magnet:?xt=urn:btih:..." /path/to/another.torrent
 ```
 
-### Linux support
+The default output directory is `torrent_downloads` next to the executable. Quote magnet links to keep shell metacharacters intact. The client continues running after a download finishes so it can seed. Press Ctrl-C to exit.
 
-The Swift library builds and links against libtorrent on Linux via pkg-config. The CLI target is macOS-only.
+## Swift API
 
-Install dependencies (Ubuntu 22.04/24.04):
-```bash
-sudo apt update
-sudo apt install libtorrent-rasterbar-dev pkg-config
-# On some repos:
-# sudo apt install libtorrent-rasterbar2.0-dev pkg-config
-```
-
-Build:
-```bash
-swift build
-```
-
-Notes:
-- The package uses pkg-config key `libtorrent-rasterbar`. Verify it resolves:
-  ```bash
-  pkg-config --cflags --libs libtorrent-rasterbar
-  ```
-- If you built libtorrent from source into a non-system prefix (e.g. `/usr/local`), ensure your runtime linker finds it (update `/etc/ld.so.conf.d/*.conf` and run `sudo ldconfig`, or export `LD_LIBRARY_PATH`).
-- The library supports Linux/arm64 if your distribution provides `libtorrent-rasterbar` for that arch.
-
-### CLI tool (macOS)
-After `swift build`, the binary is at:
-- `.build/arm64-apple-macosx/debug/clt-swiftybt`
-
-Usage:
-```bash
-# default output dir is "torrent_downloads" next to the binary
-.build/arm64-apple-macosx/debug/clt-swiftybt <magnet-or-torrent> [more...]
-
-# custom output dir
-.build/arm64-apple-macosx/debug/clt-swiftybt --dir /path/to/output <magnet-or-torrent>
-```
-
-Examples:
-```bash
-.build/arm64-apple-macosx/debug/clt-swiftybt /path/file.torrent
-.build/arm64-apple-macosx/debug/clt-swiftybt "magnet:?xt=urn:btih:..." "magnet:?xt=urn:btih:..."
-```
-
-Xcode run notes:
-- Scheme: `clt-swiftybt`
-- Destination: My Mac (Apple Silicon)
-
-### Swift API (high level)
-
-Minimal usage
 ```swift
+import Foundation
 import SwiftyBitTorrent
 
-@available(macOS 13.0, iOS 13.0, *)
-func startDownload() async throws {
-    let session = BTSession(config: .init(savePath: URL(fileURLWithPath: "/path/to/output")))
-    let torrent = try await session.addTorrent(magnet: "magnet:?xt=urn:btih:...")
+func download(file: URL, to directory: URL) async throws {
+    let session = BTSession(config: .init(savePath: directory))
+    let torrent = try await session.addTorrent(fileURL: file)
 
-    // Single snapshot
-    let snapshot = await torrent.currentStatus()
-    print("progress:", snapshot.progress)
-
-    // Stream updates for that torrent
-    for await st in torrent.statusStream(intervalSeconds: 1) {
-        print(st.progress, st.downloadRate, st.numPeers)
-        if st.progress >= 1.0 { break }
+    for await status in torrent.statusStream(intervalSeconds: 1) {
+        print(status.name, status.progress, status.downloadRate, status.numPeers)
+        if [.finished, .seeding, .error].contains(status.state) { break }
     }
 }
 ```
 
-Session-wide updates (alerts-based)
+Use `try await session.addTorrent(magnet: uri)` for a magnet link. File metadata becomes available once `torrent.status().hasMetadata` is true. Rates are in bytes per second. File priority 0 skips the file, and 1 through 7 select increasing priority.
+
+A `BTTorrent` retains its session. Dropping the wrapper releases the handle while the session can continue the transfer. Call `await session.removeTorrent(torrent)` to stop it. Passing `withData: true` also requests deletion of downloaded files. After removal, the torrent's status stream finishes on its next poll and `status()` returns `.unknown`.
+
+### Session events
+
 ```swift
-let session = BTSession(config: .init())
 for await batch in session.statusUpdatesStream(intervalMs: 1000) {
-    for st in batch {
-        print(st.state, st.progress)
+    for status in batch {
+        print(status.id, status.state, status.progress)
     }
 }
 ```
 
-### Troubleshooting
-- **"Building for 'iOS', but linking in dylib built for 'macOS'"**
-  - The CLI is macOS-only. Select `My Mac` destination. The Swift library links to `libtorrent-rasterbar` on macOS and Linux.
-- **`'libtorrent/session.hpp' file not found`**
-  - macOS: `brew install libtorrent-rasterbar`
-  - Linux: `sudo apt install libtorrent-rasterbar-dev` (or `libtorrent-rasterbar2.0-dev`), and ensure `pkg-config --libs libtorrent-rasterbar` works.
-- **`'main' attribute cannot be used in a module that contains top-level code'`**
-  - Use the `clt-swiftybt` scheme with `My Mac` destination. Clean Build Folder. The project uses a top-level `dispatchMain()` entry for the CLI.
+Status batches contain changes only. With no explicit interval, the stream uses `BTSessionConfig.postStatusIntervalMs`. Use `session.listTorrents()` for an overview, or `torrent.status()` for a current snapshot. Identifiers are hexadecimal, with the full v2 hash preferred when available.
 
-### Acknowledgements
-- Built on top of libtorrent (Rasterbar): [arvidn/libtorrent](https://github.com/arvidn/libtorrent)
+Use `session.alertsStream()` for completion, metadata and error events. The session keeps up to 1,024 pending alerts. Use one consumer per stream type because readers of the same type share a queue.
 
-### License
-- SwiftyBitTorrent: MIT
-- libtorrent (Rasterbar): BSD-3-Clause (see upstream)
+### Resume data
 
-Notes on licensing
-- BSD-3-Clause of libtorrent permits using an MIT license for this Swift wrapper. Keep attribution and the BSD disclaimer when redistributing binaries/sources that include libtorrent.
-- If you ship the CLI or any binary that links against libtorrent, include third‑party license texts (libtorrent, Boost, and any TLS libs in use) in your distribution.
-- Reference: libtorrent BSD-3-Clause license text is available upstream: [LICENSE](https://github.com/arvidn/libtorrent/blob/RC_2_0/LICENSE).
+Call `torrent.saveResumeData()` to request a snapshot. Collect results with `session.pollResumeData(timeoutMs:batch:)` off the main thread. This synchronous call can block until the timeout and returns items for any torrent in the session. Store them by `item.id` and pass `item.data` to the matching `addTorrent` overload.
 
+Only restore [resume data](https://libtorrent.org/reference-Resume_Data.html) written by your own application and protected from modification. It can include tracker URLs and peer addresses. The wrapper checks the torrent identity and applies the supplied destination or the session default.
 
+## License
+
+SwiftyBitTorrent is licensed under the [MIT License](LICENSE). Libtorrent is distributed under the [BSD 3-Clause License](https://github.com/arvidn/libtorrent/blob/RC_2_0/LICENSE). Include applicable third-party license notices when distributing binaries.

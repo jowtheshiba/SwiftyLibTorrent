@@ -1,91 +1,77 @@
 import Foundation
 import SwiftyBitTorrent
-import Dispatch
 
-struct CLT {
-    static func run() async throws {
-        var args = CommandLine.arguments
-        let exePath = args.removeFirst()
-        var downloadDir: URL?
+private let usage = "Usage: clt-swiftybt [--dir <path>] <magnet-or-torrent> [more...]"
 
-        var rest: [String] = []
-        var i = 0
-        while i < args.count {
-            let a = args[i]
-            if a == "--dir", i + 1 < args.count {
-                downloadDir = URL(fileURLWithPath: args[i + 1], isDirectory: true)
-                i += 2
-                continue
+private func fail(_ message: String, code: Int32) -> Never {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+    exit(code)
+}
+
+private func humanize(_ bytesPerSecond: Int64) -> String {
+    let units = ["B/s", "KiB/s", "MiB/s", "GiB/s"]
+    var value = Double(bytesPerSecond)
+    var unit = 0
+    while value >= 1024 && unit < units.count - 1 {
+        value /= 1024
+        unit += 1
+    }
+    return String(format: "%.1f", value) + " " + units[unit]
+}
+
+private func run() async throws {
+    var args = CommandLine.arguments.dropFirst()
+    var downloadDir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        .deletingLastPathComponent().appendingPathComponent("torrent_downloads", isDirectory: true)
+    var sources: [String] = []
+    while let arg = args.popFirst() {
+        switch arg {
+        case "-h", "--help":
+            print(usage)
+            return
+        case "--dir":
+            guard let path = args.popFirst(), !path.isEmpty, !path.hasPrefix("--") else {
+                fail("Missing path after --dir\n\(usage)", code: 2)
             }
-            rest.append(a)
-            i += 1
+            downloadDir = URL(fileURLWithPath: path, isDirectory: true)
+        case "--":
+            sources.append(contentsOf: args)
+            args.removeAll()
+        default:
+            if arg.hasPrefix("-") { fail("Unknown option \(arg)\n\(usage)", code: 2) }
+            sources.append(arg)
         }
-
-        if downloadDir == nil {
-            let exeURL = URL(fileURLWithPath: exePath).resolvingSymlinksInPath()
-            downloadDir = exeURL.deletingLastPathComponent().appendingPathComponent("torrent_downloads", isDirectory: true)
-        }
-
-        guard let downloadDir else {
-            fputs("Failed to determine download directory\n", stderr)
-            exit(2)
-        }
-
-        try FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
-
-        guard !rest.isEmpty else {
-            fputs("Usage: clt-swiftybt [--dir <path>] <magnet-or-torrent> [more...]\n", stderr)
-            exit(2)
-        }
-
-        let session = BTSession(config: .init(savePath: downloadDir))
-        var torrents: [BTTorrent] = []
-
-        for a in rest {
-            if a.hasPrefix("magnet:") {
-                let t = try await session.addTorrent(magnet: a)
-                torrents.append(t)
-            } else {
-                let url = URL(fileURLWithPath: a)
-                let t = try await session.addTorrent(fileURL: url)
-                torrents.append(t)
-            }
-        }
-
-        for await batch in session.statusUpdatesStream(intervalMs: 1000) {
-            print("\u{001B}[2J\u{001B}[H")
-            print("Saving to: \(downloadDir.path)\n")
-            for (idx, st) in batch.enumerated() {
-                let pct = Int((st.progress * 100).rounded())
-                print("[")
-                print(String(format: "%2d", idx+1), terminator: "] ")
-                print(String(format: "%3d%%", pct),
-                      "down:", humanize(bytesPerSec: st.downloadRate),
-                      "up:", humanize(bytesPerSec: st.uploadRate),
-                      "peers:", st.numPeers,
-                      "seeds:", st.numSeeds,
-                      st.state.rawValue)
-            }
+    }
+    guard !sources.isEmpty else { fail(usage, code: 2) }
+    try FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
+    let session = BTSession(config: .init(savePath: downloadDir))
+    var torrents: [BTTorrent] = []
+    for source in sources {
+        if source.hasPrefix("magnet:") {
+            torrents.append(try await session.addTorrent(magnet: source))
+        } else {
+            torrents.append(try await session.addTorrent(fileURL: URL(fileURLWithPath: source)))
         }
     }
 
-    static func humanize(bytesPerSec: Int64) -> String {
-        let units = ["B/s","KB/s","MB/s","GB/s"]
-        var value = Double(bytesPerSec)
-        var unit = 0
-        while value >= 1024.0 && unit < units.count-1 {
-            value /= 1024.0
-            unit += 1
+    // Session update batches contain only changed torrents. Take full snapshots
+    // to keep row order stable even when a transfer is idle.
+    for await _ in session.statusUpdatesStream() {
+        if isatty(STDOUT_FILENO) != 0 { print("\u{001B}[2J\u{001B}[H", terminator: "") }
+        print("Saving to \(downloadDir.path)\n")
+        for (index, torrent) in torrents.enumerated() {
+            let st = torrent.status()
+            let name = st.name.components(separatedBy: .controlCharacters).joined(separator: " ")
+            print("[\(index + 1)]", name.isEmpty ? st.id : name,
+                  "\(Int((st.progress * 100).rounded()))%",
+                  "down", humanize(st.downloadRate), "up", humanize(st.uploadRate),
+                  "peers", st.numPeers, "seeds", st.numSeeds, st.state.rawValue)
         }
-        return String(format: "%.1f %@", value, units[unit])
     }
 }
 
-
-Task {
-    do { try await CLT.run() } catch {
-        fputs("\(error)\n", stderr)
-        exit(1)
-    }
+do {
+    try await run()
+} catch {
+    fail(error.localizedDescription, code: 1)
 }
-dispatchMain()

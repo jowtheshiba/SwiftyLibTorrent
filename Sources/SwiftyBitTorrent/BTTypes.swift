@@ -1,7 +1,7 @@
 import Foundation
 
 @available(iOS 13.0, macOS 13.0, *)
-public struct BTSessionConfig {
+public struct BTSessionConfig: Sendable {
     public var savePath: URL?
     public var listenPort: Int
     public var enableDHT: Bool
@@ -40,6 +40,7 @@ public enum BTTorrentState: String, Sendable {
     case unknown
     case checking
     case downloading
+    case finished
     case seeding
     case paused
     case queued
